@@ -1,0 +1,32 @@
+services:
+  - type: web
+    name: niche-license
+    runtime: node
+    rootDir: .
+    plan: starter
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: 24
+      - key: DISCORD_TOKEN
+        sync: false
+      - key: GUILD_ID
+        sync: false
+      - key: OWNER_ID
+        value: "1176641286103650426"
+      - key: HOST
+        value: 0.0.0.0
+      - key: LICENSE_DB_PATH
+        value: /data/licenses.db
+      - key: DOWNLOADS_DIR
+        value: /data/downloads
+      - key: IP_LOG_PATH
+        value: /data/ip-log.txt
+      - key: TRUST_PROXY
+        value: "true"
+    disk:
+      name: niche-license-data
+      mountPath: /data
+      sizeGB: 1
