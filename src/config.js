@@ -3,7 +3,11 @@ import path from 'node:path';
 
 // The launcher profile on this PC belongs to laz909. Override with OWNER_ID or OWNER_IDS.
 export const DEFAULT_OWNER_ID = '1176641286103650426';
+// The owner's PC hardware ID. Owner access from the public launcher is locked to this PC.
+// Change OWNER_HWID in the host settings when the owner moves to a new PC.
+export const DEFAULT_OWNER_HWID = '5cm7vTh7x-ai3CkYAXAjLsaqky6Zb0gbA8iGKBLGnl4';
 const DISCORD_ID_RE = /^\d{17,20}$/;
+const MACHINE_ID_RE = /^[A-Za-z0-9_-]{43}$/;
 
 function loadEnvFile(file = '.env') {
     const full = path.resolve(file);
@@ -45,6 +49,10 @@ function normalizeHost(raw) {
 export function loadConfig(env = process.env) {
     if (env === process.env) loadEnvFile();
     const ownerIds = parseOwnerIds(env);
+    const ownerHwid = (env.OWNER_HWID || '').trim() || DEFAULT_OWNER_HWID;
+    if (!MACHINE_ID_RE.test(ownerHwid)) {
+        throw new Error('OWNER_HWID must be the 43-character hardware ID from the owner launcher.');
+    }
     const guildId = (env.GUILD_ID || '').trim();
     if (guildId && !DISCORD_ID_RE.test(guildId)) {
         throw new Error('GUILD_ID must be a Discord server ID (17 to 20 digits).');
@@ -65,6 +73,7 @@ export function loadConfig(env = process.env) {
     return {
         discordToken: (env.DISCORD_TOKEN || '').trim(),
         ownerIds,
+        ownerHwid,
         guildId: guildId || null,
         port,
         host: normalizeHost(env.HOST),

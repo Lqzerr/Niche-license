@@ -12,6 +12,9 @@ import {
 const DISCORD_ID_RE = /^\d{17,20}$/;
 const HWID_RE = /^[A-Za-z0-9._:-]{8,128}$/;
 const REF_RE = /^#?(\d{1,15})$/;
+// The injected client sends a license check every 4 seconds. A holder counts as in game
+// while the last client check is no older than this window.
+const CLIENT_ONLINE_WINDOW_MS = 15_000;
 
 export class LicenseError extends Error {
     constructor(code, message, httpStatus = 400) {
@@ -48,6 +51,8 @@ function rowToLicense(row, now) {
         revokedBy: row.revoked_by ?? null,
         revokeReason: row.revoke_reason ?? null,
         lastUsedAt: toNumberOrNull(row.last_used_at),
+        clientLastSeenAt: toNumberOrNull(row.client_last_seen_at),
+        inGame: row.client_last_seen_at != null && now - Number(row.client_last_seen_at) <= CLIENT_ONLINE_WINDOW_MS,
     };
     return { ...base, status: licenseStatus(base, now) };
 }
@@ -275,7 +280,7 @@ export class LicenseService {
         return rowToLicense(this.rowById(row.id), now);
     }
 
-    validate({ key, hwid }) {
+    validate({ key, hwid, client = false }) {
         const normalized = normalizeKey(key);
         if (!normalized) {
             throw new LicenseError('invalid_key', 'That is not a valid Niche license key.');
@@ -299,8 +304,14 @@ export class LicenseService {
         if (row.hwid_hash !== hashHwid(hwid)) {
             throw new LicenseError('hwid_mismatch', 'This license key is activated on a different PC.', 409);
         }
-        this.db.prepare('UPDATE licenses SET last_used_at = ? WHERE id = ?').run(now, row.id);
-        return rowToLicense(row, now);
+        if (client === true) {
+            // Called by the injected client. Mark it as in game and remember the last check.
+            this.db.prepare('UPDATE licenses SET last_used_at = ?, client_last_seen_at = ? WHERE id = ?')
+                .run(now, now, row.id);
+        } else {
+            this.db.prepare('UPDATE licenses SET last_used_at = ? WHERE id = ?').run(now, row.id);
+        }
+        return rowToLicense(this.rowById(row.id), now);
     }
 
     list({ status = 'all', discordUserId = null, page = 1, pageSize = 10 } = {}) {

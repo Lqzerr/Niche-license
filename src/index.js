@@ -16,6 +16,7 @@ async function main() {
     const server = createApiServer({
         service,
         ownerIds: config.ownerIds,
+        ownerHwid: config.ownerHwid,
         verifyDiscordToken,
         rateLimit: { windowMs: 60_000, max: config.apiRateLimit },
         trustProxy: config.trustProxy,
@@ -45,6 +46,7 @@ async function main() {
     console.log(`[updates] ${config.updatesDir} -> /api/v1/update`);
     console.log(`[iplog] ${config.ipLogPath}`);
     console.log(`[owner] ${config.ownerIds.join(', ')} (default owner: 1176641286103650426)`);
+    console.log('[owner] public-launcher owner access is locked to OWNER_HWID');
 
     let botClient = null;
     if (config.discordToken) {

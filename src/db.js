@@ -22,11 +22,19 @@ CREATE TABLE IF NOT EXISTS licenses (
     revoked_at INTEGER,
     revoked_by TEXT,
     revoke_reason TEXT,
-    last_used_at INTEGER
+    last_used_at INTEGER,
+    client_last_seen_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_licenses_discord_user ON licenses(discord_user_id);
 CREATE INDEX IF NOT EXISTS idx_licenses_created_at ON licenses(created_at);
 `;
+
+function ensureColumn(db, table, column, definition) {
+    const columns = db.prepare(`PRAGMA table_info(${table})`).all();
+    if (!columns.some((entry) => entry.name === column)) {
+        db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
+}
 
 export function openDatabase(dbPath) {
     if (dbPath !== ':memory:') {
@@ -41,5 +49,7 @@ export function openDatabase(dbPath) {
         db.exec('PRAGMA journal_mode = WAL;');
     }
     db.exec(SCHEMA);
+    // Databases created before in-game presence tracking need the new column.
+    ensureColumn(db, 'licenses', 'client_last_seen_at', 'INTEGER');
     return db;
 }

@@ -2,13 +2,18 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { createDiscordTokenVerifier } from './discordAuth.js';
 import { clientIp } from './iplog.js';
 import { LicenseError, toApiLicense } from './licenses.js';
 
 const MAX_BODY_BYTES = 16 * 1024;
-const MAX_UPDATE_BYTES = 64 * 1024 * 1024;
+const MAX_DLL_BYTES = 64 * 1024 * 1024;
+const MAX_UPDATE_BYTES = MAX_DLL_BYTES + 1024;
 const MIN_DLL_BYTES = 64 * 1024;
+const PACKAGE_HEADER_BYTES = 28;
+const PACKAGE_TAG_BYTES = 16;
+const realpathNative = promisify(fs.realpath.native);
 const LAUNCHER_LOG_DEDUPE_MS = 30 * 60 * 1000;
 const DOWNLOAD_LOG_DEDUPE_MS = 30 * 1000;
 const PRIVACY_NOTE = 'This server records the IP address and time of each download and launcher license check.';
@@ -140,7 +145,7 @@ function readBinaryBody(req, limit) {
                 return;
             }
             if (chunks.length === 0) {
-                reject(new LicenseError('invalid_dll', 'Send a built Niche.dll in the request body.', 400));
+                reject(new LicenseError('invalid_dll', 'Send a protected Niche.dll package in the request body.', 400));
                 return;
             }
             resolve(Buffer.concat(chunks));
@@ -160,18 +165,35 @@ function writeFileAtomicSync(file, data) {
     }
 }
 
-function updatePaths(updatesDir) {
-    const root = path.resolve(updatesDir);
-    return { root, dll: path.join(root, 'Niche.dll'), meta: path.join(root, 'update.json') };
+// A protected package is "NCPK", version 1, reserved 3 bytes, the plaintext DLL size as a
+// little-endian uint64, a 12-byte nonce, the ciphertext and a 16-byte GCM tag. The server
+// stores and serves only this encrypted package, never a usable Niche.dll.
+function isValidProtectedPackage(bytes) {
+    if (!Buffer.isBuffer(bytes) || bytes.length < PACKAGE_HEADER_BYTES + PACKAGE_TAG_BYTES) return false;
+    if (bytes[0] !== 0x4e || bytes[1] !== 0x43 || bytes[2] !== 0x50 || bytes[3] !== 0x4b) return false;
+    if (bytes[4] !== 1) return false;
+    const plainSize = bytes.readBigUInt64LE(8);
+    if (plainSize < BigInt(MIN_DLL_BYTES) || plainSize > BigInt(MAX_DLL_BYTES)) return false;
+    return BigInt(bytes.length) === BigInt(PACKAGE_HEADER_BYTES) + plainSize + BigInt(PACKAGE_TAG_BYTES);
 }
 
-// Returns { sha256, size, pushedAt } for the pushed DLL, or null when nothing is pushed yet.
+function updatePaths(updatesDir) {
+    const root = path.resolve(updatesDir);
+    return {
+        root,
+        pkg: path.join(root, 'Niche.pkg'),
+        meta: path.join(root, 'update.json'),
+        legacyDll: path.join(root, 'Niche.dll'),
+    };
+}
+
+// Returns { sha256, size, pushedAt } for the pushed protected package, or null when nothing is pushed yet.
 function readUpdateMeta(updatesDir) {
     if (!updatesDir) return null;
     try {
         const files = updatePaths(updatesDir);
         const meta = JSON.parse(fs.readFileSync(files.meta, 'utf8'));
-        const stat = fs.statSync(files.dll);
+        const stat = fs.statSync(files.pkg);
         if (!meta || typeof meta.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(meta.sha256)) return null;
         if (!stat.isFile() || stat.size === 0 || stat.size !== meta.size) return null;
         return {
@@ -237,6 +259,22 @@ function samePath(left, right) {
     return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
+// Files that must never be offered through /download, even if they are placed in DOWNLOADS_DIR.
+// Launchers carry their own protected DLL, and owner vaults, source code and the private launcher
+// are for the owner PC only.
+function isPrivateDownloadName(name) {
+    const lower = name.toLowerCase();
+    return (
+        lower.endsWith('.dll') ||
+        lower.endsWith('.vault') ||
+        lower.endsWith('.enc') ||
+        lower.includes('source') ||
+        lower.includes('private') ||
+        lower.startsWith('niche-owner') ||
+        lower.startsWith('nicheowner')
+    );
+}
+
 // Maps /download/<name> to a real file inside downloadsDir. Returns null for bad names.
 async function resolveDownloadFile(downloadsDir, rawName) {
     if (!downloadsDir) return null;
@@ -249,6 +287,7 @@ async function resolveDownloadFile(downloadsDir, rawName) {
     if (
         !name ||
         name.startsWith('.') ||
+        isPrivateDownloadName(name) ||
         name.includes('/') ||
         name.includes('\\') ||
         name.includes(':') ||
@@ -260,9 +299,16 @@ async function resolveDownloadFile(downloadsDir, rawName) {
     const full = path.resolve(root, name);
     if (path.dirname(full) !== root) return null;
     try {
-        const stat = await fs.promises.stat(full);
+        // Resolve Windows 8.3 short names and symlinks, then check the real file name and folder.
+        // fs.realpath.native uses GetFinalPathNameByHandleW, which expands short names to long names.
+        const realRoot = await realpathNative(root);
+        const realFull = await realpathNative(full);
+        if (!samePath(path.dirname(realFull), realRoot)) return null;
+        const realName = path.basename(realFull);
+        if (isPrivateDownloadName(realName)) return null;
+        const stat = await fs.promises.stat(realFull);
         if (!stat.isFile()) return null;
-        return { name, full, size: stat.size };
+        return { name: realName, full: realFull, size: stat.size };
     } catch {
         return null;
     }
@@ -274,7 +320,7 @@ async function listDownloadFiles(downloadsDir, excludePath = null) {
         const entries = await fs.promises.readdir(path.resolve(downloadsDir), { withFileTypes: true });
         const files = [];
         for (const entry of entries) {
-            if (!entry.isFile() || entry.name.startsWith('.')) continue;
+            if (!entry.isFile() || entry.name.startsWith('.') || isPrivateDownloadName(entry.name)) continue;
             const full = path.join(downloadsDir, entry.name);
             if (excludePath && samePath(full, excludePath)) continue;
             try {
@@ -319,6 +365,7 @@ function sendDownloadFilePage(res, file, headOnly = false) {
 export function createApiServer({
     service,
     ownerIds,
+    ownerHwid = '',
     verifyDiscordToken,
     rateLimit = { windowMs: 60_000, max: 120 },
     trustProxy = false,
@@ -452,21 +499,23 @@ export function createApiServer({
                     throw new LicenseError('not_owner', 'This Discord account is not the Niche owner.', 403);
                 }
                 const bytes = await readBinaryBody(req, MAX_UPDATE_BYTES);
-                if (bytes.length < MIN_DLL_BYTES || bytes[0] !== 0x4d || bytes[1] !== 0x5a) {
-                    throw new LicenseError('invalid_dll', 'Send a built Niche.dll in the request body.', 400);
+                if (!isValidProtectedPackage(bytes)) {
+                    throw new LicenseError('invalid_dll', 'Send a protected Niche.dll package in the request body.', 400);
                 }
                 const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
                 const pushedAt = new Date(now()).toISOString();
                 const files = updatePaths(updatesDir);
                 fs.mkdirSync(files.root, { recursive: true });
-                writeFileAtomicSync(files.dll, bytes);
+                writeFileAtomicSync(files.pkg, bytes);
                 writeFileAtomicSync(files.meta, JSON.stringify({ sha256, size: bytes.length, pushedAt, pushedBy: user.id }));
-                logger?.log?.(`[update] pushed Niche.dll (${bytes.length} bytes, sha256 ${sha256.slice(0, 12)})`);
+                // Remove a plain DLL stored by an older server so it cannot be downloaded.
+                fs.rmSync(files.legacyDll, { force: true });
+                logger?.log?.(`[update] pushed protected Niche package (${bytes.length} bytes, sha256 ${sha256.slice(0, 12)})`);
                 sendJson(res, 200, { ok: true, update: { sha256, size: bytes.length, pushedAt } });
                 return;
             }
 
-            if ((req.method === 'GET' || req.method === 'HEAD') && path === '/api/v1/update/dll') {
+            if ((req.method === 'GET' || req.method === 'HEAD') && path === '/api/v1/update/package') {
                 const meta = readUpdateMeta(updatesDir);
                 if (!meta) {
                     sendJson(res, 404, { ok: false, code: 'no_update', error: 'No update has been pushed yet.' });
@@ -483,20 +532,30 @@ export function createApiServer({
                     res.end();
                     return;
                 }
-                const stream = fs.createReadStream(files.dll);
+                const stream = fs.createReadStream(files.pkg);
                 stream.on('error', (error) => {
-                    logger?.error?.(`[update] could not read ${files.dll}: ${error?.message || error}`);
+                    logger?.error?.(`[update] could not read ${files.pkg}: ${error?.message || error}`);
                     res.destroy(error);
                 });
                 stream.pipe(res);
                 return;
             }
 
-            if (path === '/api/v1/update' || path === '/api/v1/update/dll') {
+            // Old launchers used this endpoint for a plain Niche.dll. Keep it closed now.
+            if (path === '/api/v1/update/dll') {
+                sendJson(res, 404, {
+                    ok: false,
+                    code: 'no_update',
+                    error: 'The update endpoint moved to /api/v1/update/package.',
+                });
+                return;
+            }
+
+            if (path === '/api/v1/update' || path === '/api/v1/update/package') {
                 sendJson(res, 405, {
                     ok: false,
                     code: 'method_not_allowed',
-                    error: path.endsWith('/dll') ? 'Use GET for this endpoint.' : 'Use GET or POST for this endpoint.',
+                    error: path.endsWith('/package') ? 'Use GET for this endpoint.' : 'Use GET or POST for this endpoint.',
                 });
                 return;
             }
@@ -522,9 +581,10 @@ export function createApiServer({
             }
 
             if (req.method === 'POST' && path === '/api/v1/validate') {
-                logLauncher(req, 'License check');
                 const body = await readJsonBody(req);
-                const license = service.validate({ key: body.key, hwid: body.hwid });
+                const fromClient = body.client === true;
+                if (!fromClient) logLauncher(req, 'License check');
+                const license = service.validate({ key: body.key, hwid: body.hwid, client: fromClient });
                 sendJson(res, 200, { ok: true, license: toApiLicense(license) });
                 return;
             }
@@ -538,6 +598,7 @@ export function createApiServer({
                 if (!owners.has(user.id)) {
                     throw new LicenseError('not_owner', 'This Discord account is not the Niche owner.', 403);
                 }
+                const serverNow = service.nowMs();
                 const members = service.activeLicenses().map((license) => ({
                     id: license.id,
                     name: license.discordUsername || license.note || 'Member',
@@ -551,6 +612,13 @@ export function createApiServer({
                     hwidBound: license.hwidBound,
                     hwidBoundAt: license.hwidBoundAt,
                     lastUsedAt: license.lastUsedAt,
+                    inGame: license.inGame,
+                    clientLastSeenAt: license.clientLastSeenAt,
+                    // Relative age uses the server clock, so the launcher clock does not matter.
+                    clientLastSeenSecondsAgo:
+                        license.clientLastSeenAt == null
+                            ? null
+                            : Math.max(0, Math.floor((serverNow - license.clientLastSeenAt) / 1000)),
                 }));
                 sendJson(res, 200, { ok: true, members });
                 return;
@@ -570,6 +638,16 @@ export function createApiServer({
                 const user = await verifyToken(token);
                 if (!owners.has(user.id)) {
                     throw new LicenseError('not_owner', 'This Discord account is not the Niche owner.', 403);
+                }
+                if (ownerHwid) {
+                    const body = await readJsonBody(req);
+                    const hwid = typeof body.hwid === 'string' ? body.hwid.trim() : '';
+                    if (!hwid) {
+                        throw new LicenseError('owner_hwid_required', 'Owner access needs this PC hardware ID.', 400);
+                    }
+                    if (hwid !== ownerHwid) {
+                        throw new LicenseError('owner_hwid_mismatch', 'Owner access is locked to the owner PC.', 403);
+                    }
                 }
                 sendJson(res, 200, {
                     ok: true,
