@@ -468,6 +468,17 @@ export class LicenseService {
         return license;
     }
 
+    // Active licenses are the people who can use the client right now: started, not revoked, not expired.
+    activeLicenses() {
+        const now = this.nowMs();
+        const rows = this.db.prepare(`
+            SELECT * FROM licenses
+            WHERE revoked_at IS NULL AND starts_at IS NOT NULL AND (expires_at IS NULL OR expires_at > ?)
+            ORDER BY COALESCE(last_used_at, starts_at) DESC, id DESC
+        `).all(now);
+        return rows.map((row) => rowToLicense(row, now));
+    }
+
     stats() {
         const now = this.nowMs();
         const count = (sql, ...params) => Number(this.db.prepare(sql).get(...params)?.total ?? 0);

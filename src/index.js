@@ -21,6 +21,7 @@ async function main() {
         trustProxy: config.trustProxy,
         ipLog,
         downloadsDir: config.downloadsDir,
+        updatesDir: config.updatesDir,
     });
 
     await new Promise((resolve, reject) => {
@@ -41,6 +42,7 @@ async function main() {
     console.log(`[api] health: http://${config.host === '0.0.0.0' ? '127.0.0.1' : config.host}:${actualPort}/health`);
     console.log(`[db] ${config.dbPath}`);
     console.log(`[downloads] ${config.downloadsDir} -> /download`);
+    console.log(`[updates] ${config.updatesDir} -> /api/v1/update`);
     console.log(`[iplog] ${config.ipLogPath}`);
     console.log(`[owner] ${config.ownerIds.join(', ')} (default owner: 1176641286103650426)`);
 

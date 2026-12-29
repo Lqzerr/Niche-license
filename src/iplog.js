@@ -57,14 +57,15 @@ export function normalizeIp(value) {
 }
 
 // Returns the IP address of the caller.
-// With trustProxy on (a hosted service such as Render behind Cloudflare), the socket
-// address is the proxy, so read the headers that the proxy sets. Cloudflare's
-// CF-Connecting-IP and True-Client-IP cannot be forged by the caller; X-Forwarded-For can
-// keep a forged value on the left, so its rightmost entry is used as the last fallback.
+// With trustProxy on (a hosted service behind a trusted proxy), the socket address is
+// the proxy, so read the headers that the proxy sets. Cloudflare's CF-Connecting-IP and
+// True-Client-IP (Render) and Railway's X-Real-IP are overwritten by the proxy and cannot
+// be forged by the caller. X-Forwarded-For can keep a forged value on the left, so its
+// rightmost entry is used only as the last fallback.
 export function clientIp(req, trustProxy = false) {
     const remote = normalizeIp(req.socket?.remoteAddress || '');
     if (!trustProxy) return remote;
-    for (const name of ['cf-connecting-ip', 'true-client-ip']) {
+    for (const name of ['cf-connecting-ip', 'true-client-ip', 'x-real-ip']) {
         const raw = req.headers[name];
         if (typeof raw === 'string') {
             const ip = normalizeIp(raw);

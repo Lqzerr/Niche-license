@@ -1,4 +1,5 @@
 import http from 'node:http';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createDiscordTokenVerifier } from './discordAuth.js';
@@ -6,6 +7,8 @@ import { clientIp } from './iplog.js';
 import { LicenseError, toApiLicense } from './licenses.js';
 
 const MAX_BODY_BYTES = 16 * 1024;
+const MAX_UPDATE_BYTES = 64 * 1024 * 1024;
+const MIN_DLL_BYTES = 64 * 1024;
 const LAUNCHER_LOG_DEDUPE_MS = 30 * 60 * 1000;
 const DOWNLOAD_LOG_DEDUPE_MS = 30 * 1000;
 const PRIVACY_NOTE = 'This server records the IP address and time of each download and launcher license check.';
@@ -115,6 +118,70 @@ function readJsonBody(req) {
         });
         req.on('error', () => reject(new LicenseError('invalid_request', 'The request could not be read.', 400)));
     });
+}
+
+function readBinaryBody(req, limit) {
+    return new Promise((resolve, reject) => {
+        let size = 0;
+        let tooLarge = false;
+        const chunks = [];
+        req.on('data', (chunk) => {
+            size += chunk.length;
+            if (size > limit) {
+                tooLarge = true;
+                chunks.length = 0;
+                return;
+            }
+            if (!tooLarge) chunks.push(chunk);
+        });
+        req.on('end', () => {
+            if (tooLarge) {
+                reject(new LicenseError('body_too_large', 'The request body is too large.', 413));
+                return;
+            }
+            if (chunks.length === 0) {
+                reject(new LicenseError('invalid_dll', 'Send a built Niche.dll in the request body.', 400));
+                return;
+            }
+            resolve(Buffer.concat(chunks));
+        });
+        req.on('error', () => reject(new LicenseError('invalid_request', 'The request could not be read.', 400)));
+    });
+}
+
+function writeFileAtomicSync(file, data) {
+    const temp = `${file}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    try {
+        fs.writeFileSync(temp, data);
+        fs.renameSync(temp, file);
+    } catch (error) {
+        fs.rmSync(temp, { force: true });
+        throw error;
+    }
+}
+
+function updatePaths(updatesDir) {
+    const root = path.resolve(updatesDir);
+    return { root, dll: path.join(root, 'Niche.dll'), meta: path.join(root, 'update.json') };
+}
+
+// Returns { sha256, size, pushedAt } for the pushed DLL, or null when nothing is pushed yet.
+function readUpdateMeta(updatesDir) {
+    if (!updatesDir) return null;
+    try {
+        const files = updatePaths(updatesDir);
+        const meta = JSON.parse(fs.readFileSync(files.meta, 'utf8'));
+        const stat = fs.statSync(files.dll);
+        if (!meta || typeof meta.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(meta.sha256)) return null;
+        if (!stat.isFile() || stat.size === 0 || stat.size !== meta.size) return null;
+        return {
+            sha256: meta.sha256,
+            size: stat.size,
+            pushedAt: typeof meta.pushedAt === 'string' ? meta.pushedAt : null,
+        };
+    } catch {
+        return null;
+    }
 }
 
 function createRateLimiter({ windowMs, max, trustProxy, now }) {
@@ -259,6 +326,7 @@ export function createApiServer({
     now = () => Date.now(),
     ipLog = null,
     downloadsDir = null,
+    updatesDir = null,
 }) {
     if (!service) throw new Error('A license service is required.');
     const owners = new Set((ownerIds ?? [...service.ownerIds]).map(String));
@@ -332,6 +400,12 @@ export function createApiServer({
                 return;
             }
 
+            // Some hosts check the root path during deploy health checks.
+            if (req.method === 'GET' && path === '/') {
+                sendJson(res, 200, { ok: true, service: 'niche-license', health: '/health' });
+                return;
+            }
+
             if (!checkRateLimit(req).allowed) {
                 sendJson(
                     res,
@@ -360,6 +434,73 @@ export function createApiServer({
                 return;
             }
 
+            if (req.method === 'GET' && path === '/api/v1/update') {
+                sendJson(res, 200, { ok: true, update: readUpdateMeta(updatesDir) });
+                return;
+            }
+
+            if (req.method === 'POST' && path === '/api/v1/update') {
+                if (!updatesDir) {
+                    throw new LicenseError('updates_unavailable', 'This server has no update folder configured.', 500);
+                }
+                const token = bearerToken(req);
+                if (!token) {
+                    throw new LicenseError('discord_token_required', 'Connect Discord to use owner access.', 401);
+                }
+                const user = await verifyToken(token);
+                if (!owners.has(user.id)) {
+                    throw new LicenseError('not_owner', 'This Discord account is not the Niche owner.', 403);
+                }
+                const bytes = await readBinaryBody(req, MAX_UPDATE_BYTES);
+                if (bytes.length < MIN_DLL_BYTES || bytes[0] !== 0x4d || bytes[1] !== 0x5a) {
+                    throw new LicenseError('invalid_dll', 'Send a built Niche.dll in the request body.', 400);
+                }
+                const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+                const pushedAt = new Date(now()).toISOString();
+                const files = updatePaths(updatesDir);
+                fs.mkdirSync(files.root, { recursive: true });
+                writeFileAtomicSync(files.dll, bytes);
+                writeFileAtomicSync(files.meta, JSON.stringify({ sha256, size: bytes.length, pushedAt, pushedBy: user.id }));
+                logger?.log?.(`[update] pushed Niche.dll (${bytes.length} bytes, sha256 ${sha256.slice(0, 12)})`);
+                sendJson(res, 200, { ok: true, update: { sha256, size: bytes.length, pushedAt } });
+                return;
+            }
+
+            if ((req.method === 'GET' || req.method === 'HEAD') && path === '/api/v1/update/dll') {
+                const meta = readUpdateMeta(updatesDir);
+                if (!meta) {
+                    sendJson(res, 404, { ok: false, code: 'no_update', error: 'No update has been pushed yet.' });
+                    return;
+                }
+                const files = updatePaths(updatesDir);
+                res.writeHead(200, {
+                    'Content-Type': 'application/octet-stream',
+                    'Content-Length': meta.size,
+                    'Cache-Control': 'no-store',
+                    'X-Content-Type-Options': 'nosniff',
+                });
+                if (req.method === 'HEAD') {
+                    res.end();
+                    return;
+                }
+                const stream = fs.createReadStream(files.dll);
+                stream.on('error', (error) => {
+                    logger?.error?.(`[update] could not read ${files.dll}: ${error?.message || error}`);
+                    res.destroy(error);
+                });
+                stream.pipe(res);
+                return;
+            }
+
+            if (path === '/api/v1/update' || path === '/api/v1/update/dll') {
+                sendJson(res, 405, {
+                    ok: false,
+                    code: 'method_not_allowed',
+                    error: path.endsWith('/dll') ? 'Use GET for this endpoint.' : 'Use GET or POST for this endpoint.',
+                });
+                return;
+            }
+
             if (req.method === 'POST' && path === '/api/v1/activate') {
                 logLauncher(req, 'Activated a license');
                 const body = await readJsonBody(req);
@@ -385,6 +526,38 @@ export function createApiServer({
                 const body = await readJsonBody(req);
                 const license = service.validate({ key: body.key, hwid: body.hwid });
                 sendJson(res, 200, { ok: true, license: toApiLicense(license) });
+                return;
+            }
+
+            if (req.method === 'GET' && path === '/api/v1/owner/access') {
+                const token = bearerToken(req);
+                if (!token) {
+                    throw new LicenseError('discord_token_required', 'Connect Discord to use owner access.', 401);
+                }
+                const user = await verifyToken(token);
+                if (!owners.has(user.id)) {
+                    throw new LicenseError('not_owner', 'This Discord account is not the Niche owner.', 403);
+                }
+                const members = service.activeLicenses().map((license) => ({
+                    id: license.id,
+                    name: license.discordUsername || license.note || 'Member',
+                    discordUserId: license.discordUserId,
+                    discordUsername: license.discordUsername,
+                    note: license.note,
+                    keyMask: license.keyMask,
+                    lifetime: license.lifetime,
+                    startsAt: license.startsAt,
+                    expiresAt: license.expiresAt,
+                    hwidBound: license.hwidBound,
+                    hwidBoundAt: license.hwidBoundAt,
+                    lastUsedAt: license.lastUsedAt,
+                }));
+                sendJson(res, 200, { ok: true, members });
+                return;
+            }
+
+            if (path === '/api/v1/owner/access') {
+                sendJson(res, 405, { ok: false, code: 'method_not_allowed', error: 'Use GET for this endpoint.' });
                 return;
             }
 
@@ -434,7 +607,7 @@ export function createApiServer({
             sendJson(res, 500, { ok: false, code: 'server_error', error: 'Something went wrong on the license server.' });
         }
     });
-    server.requestTimeout = 20_000;
+    server.requestTimeout = 120_000;
     server.headersTimeout = 15_000;
     return server;
 }

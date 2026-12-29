@@ -33,6 +33,15 @@ export function parseOwnerIds(env = process.env) {
     return [...new Set(ids)];
 }
 
+// Node's listen() needs a bare IPv6 address. Accept the bracketed URL form (for example
+// "[::]", which Railway users type for "all interfaces") and extra spaces, so a small
+// typing mistake does not stop the API.
+function normalizeHost(raw) {
+    let host = String(raw ?? '').trim();
+    if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1).trim();
+    return host || '127.0.0.1';
+}
+
 export function loadConfig(env = process.env) {
     if (env === process.env) loadEnvFile();
     const ownerIds = parseOwnerIds(env);
@@ -50,14 +59,18 @@ export function loadConfig(env = process.env) {
     if (!Number.isInteger(apiRateLimit) || apiRateLimit < 1 || apiRateLimit > 100000) {
         throw new Error('API_RATE_LIMIT must be a whole number from 1 to 100000.');
     }
+    const dbPath = path.resolve(env.LICENSE_DB_PATH || path.join('data', 'licenses.db'));
+    // Pushed launcher updates live next to the database, so on Railway they land on the /data disk.
+    const updatesDir = path.resolve(env.UPDATES_DIR || path.join(path.dirname(dbPath), 'updates'));
     return {
         discordToken: (env.DISCORD_TOKEN || '').trim(),
         ownerIds,
         guildId: guildId || null,
         port,
-        host: (env.HOST || '127.0.0.1').trim() || '127.0.0.1',
-        dbPath: path.resolve(env.LICENSE_DB_PATH || path.join('data', 'licenses.db')),
+        host: normalizeHost(env.HOST),
+        dbPath,
         downloadsDir: path.resolve(env.DOWNLOADS_DIR || 'downloads'),
+        updatesDir,
         ipLogPath: path.resolve(env.IP_LOG_PATH || path.join('data', 'ip-log.txt')),
         trustProxy: ['1', 'true', 'yes'].includes(String(env.TRUST_PROXY || '').toLowerCase()),
         apiRateLimit,
