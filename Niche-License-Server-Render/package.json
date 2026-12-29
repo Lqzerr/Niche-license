@@ -1,0 +1,18 @@
+{
+  "name": "niche-license-bot",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Discord bot and license API for Niche Client",
+  "type": "module",
+  "main": "src/index.js",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "discord.js": "^14.29.0"
+  }
+}
